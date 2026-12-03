@@ -1,12 +1,124 @@
 package app
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+type cleanConfirmationReader func()
+
+func (confirm cleanConfirmationReader) Read(p []byte) (int, error) {
+	confirm()
+	return strings.NewReader("y\n").Read(p)
+}
+
+func TestCleanProtectsCurrentBranchAndCleansOtherBranches(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		wantMessage string
+		blocked     bool
+	}{
+		{name: "already dirty", wantMessage: "- skip: current (worktree has local changes"},
+		{name: "edited during confirmation", wantMessage: "current -> skipped: worktree has local changes"},
+		{name: "ignored file collision", wantMessage: "current -> failed to switch to main before deletion"},
+		{name: "active merge", wantMessage: "Git operation is in progress (MERGE_HEAD)", blocked: true},
+		{name: "pending restack", wantMessage: "pending restack", blocked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := newTestRepo(t)
+			withRepoCwd(t, repo, func() {
+				cli := New()
+				mustWriteFile(t, filepath.Join(repo, ".gitignore"), "local-cache\n")
+				mustGit(t, repo, "add", ".gitignore")
+				mustGit(t, repo, "commit", "-m", "ignore local cache")
+				mustRunCLI(t, cli, []string{"init"})
+				mustRunCLI(t, cli, []string{"new", "other"})
+				mustGit(t, repo, "switch", "main")
+				mustRunCLI(t, cli, []string{"new", "current"})
+				head := strings.TrimSpace(mustGitOutput(t, repo, "rev-parse", "HEAD"))
+				mustGit(t, repo, "switch", "main")
+				mustWriteFile(t, filepath.Join(repo, "local-cache"), "trunk version\n")
+				mustGit(t, repo, "add", "-f", "local-cache")
+				mustGit(t, repo, "commit", "-m", "track cache path on trunk")
+				mustGit(t, repo, "push", "origin", "main")
+				mustGit(t, repo, "switch", "current")
+
+				fakeBin := t.TempDir()
+				ghPath := filepath.Join(fakeBin, "gh")
+				mustWriteFile(t, ghPath, fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "list" ] && [ "$3" = "--head" ]; then
+  echo '[{"number":42,"baseRefName":"main","headRefOid":"%s","state":"MERGED","mergeCommit":{"oid":"%s"}}]'
+  exit 0
+fi
+exit 1
+`, head, head))
+				if err := os.Chmod(ghPath, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+				var output bytes.Buffer
+				args := []string{"clean", "--all", "--yes"}
+				cli = NewWithIO(nil, &output, &output)
+				switch tc.name {
+				case "already dirty":
+					mustGit(t, repo, "config", "status.showUntrackedFiles", "no")
+					mustWriteFile(t, filepath.Join(repo, "notes.txt"), "untracked work\n")
+				case "edited during confirmation":
+					args = []string{"clean", "--all"}
+					cli = NewWithIO(cleanConfirmationReader(func() {
+						mustWriteFile(t, filepath.Join(repo, "README.md"), "staged edit\n")
+						mustGit(t, repo, "add", "README.md")
+						mustWriteFile(t, filepath.Join(repo, "README.md"), "unstaged edit\n")
+					}), &output, &output)
+				case "ignored file collision":
+					mustWriteFile(t, filepath.Join(repo, "local-cache"), "ignored work\n")
+				case "active merge":
+					mustGit(t, repo, "switch", "-c", "merge-source")
+					mustGit(t, repo, "commit", "--allow-empty", "-m", "unchanged tree")
+					mustGit(t, repo, "switch", "current")
+					mustGit(t, repo, "merge", "--no-ff", "--no-commit", "merge-source")
+				case "pending restack":
+					err := saveOperation(repo, &RestackOperation{Type: "restack", Mode: "rebase", OriginalBranch: "current", Queue: []string{"other"}, OriginalHeads: map[string]string{"other": head}})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				code := cli.Run(args, canonicalBinName)
+				if (code != 0) != tc.blocked || !strings.Contains(output.String(), tc.wantMessage) {
+					t.Fatalf("unexpected clean result: exit=%d\n%s", code, &output)
+				}
+				branch, err := currentBranch()
+				if err != nil || branch != "current" || !localBranchExists("current") {
+					t.Fatalf("current branch was not preserved: branch=%q err=%v\n%s", branch, err, &output)
+				}
+				state, err := loadState(repo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if state.Branches["current"] == nil || (state.Branches["other"] != nil) != tc.blocked || localBranchExists("other") != tc.blocked {
+					t.Fatalf("unexpected branch cleanup:\n%s", &output)
+				}
+				if tc.name == "ignored file collision" {
+					data, err := os.ReadFile(filepath.Join(repo, "local-cache"))
+					if string(data) != "ignored work\n" || err != nil {
+						t.Fatalf("ignored file was not preserved: %q, %v", data, err)
+					}
+				}
+				if tc.name == "edited during confirmation" {
+					if got := mustGitOutput(t, repo, "status", "--porcelain"); strings.TrimSpace(got) != "MM README.md" {
+						t.Fatalf("staged and unstaged edits were not preserved: %q", got)
+					}
+				}
+			})
+		})
+	}
+}
 
 func TestCleanFetchesMissingPRHeadAfterSquashMerge(t *testing.T) {
 	for _, tc := range []struct {
@@ -156,6 +268,7 @@ func TestCleanDefaultsToCurrentStackScope(t *testing.T) {
 		mustGit(t, repo, "push", "origin", ":old-a")
 		mustGit(t, repo, "push", "origin", ":old-b")
 		mustGit(t, repo, "switch", "active-a")
+		mustWriteFile(t, filepath.Join(repo, "active-a.txt"), "work in progress\n")
 
 		fakeBin := t.TempDir()
 		ghPath := filepath.Join(fakeBin, "gh")
@@ -180,6 +293,9 @@ func TestCleanDefaultsToCurrentStackScope(t *testing.T) {
 		}
 		if !branchExists("old-b") {
 			t.Fatalf("expected old-b to remain outside current stack scope")
+		}
+		if got := mustGitOutput(t, repo, "status", "--porcelain"); got != " M active-a.txt\n" {
+			t.Fatalf("expected active-a's local edit to remain, got %q", got)
 		}
 
 		state, err := loadState(repo)

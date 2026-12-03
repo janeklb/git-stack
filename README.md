@@ -139,7 +139,7 @@ Use `git-stack template pr` to edit the repo template, or `git-stack template pr
 
 ## Key constraints
 
-- Mutating commands require a clean worktree.
+- Mutating commands generally require a clean worktree. `clean` can remove other branches while you have local changes; it skips the checked-out branch if it cannot safely switch to trunk.
 - Full clones are required; single-branch clones are not supported.
 - The repository must have an `origin` remote, and `refs/remotes/origin/HEAD` must be available for trunk detection.
 - `submit` is the command that creates or updates PRs; a plain `git push` does not.

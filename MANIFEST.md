@@ -21,7 +21,7 @@
 - Full clone workflow (not single-branch clone).
 - Remote `origin` exists and is the canonical remote.
 - `refs/remotes/origin/HEAD` is available for trunk detection.
-- Local git state is clean before mutating commands.
+- Commands that switch branches or rewrite history generally require a clean worktree. `clean` can reconcile other branches while the worktree has local edits.
 - Persisted stack state is an internal implementation detail managed by the tool, not a setup step users should need to think about during normal use.
 - "Current stack" should be interpreted consistently across commands as the connected tracked component rooted at the topmost tracked ancestor of the current branch, including all tracked descendants beneath that root.
 
