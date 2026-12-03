@@ -72,7 +72,7 @@ Mutating commands generally require a clean worktree. clean can remove other bra
 			return nil
 		},
 	}
-	root.CompletionOptions.DisableDefaultCmd = false
+	root.CompletionOptions.DisableDefaultCmd = true
 	root.SetHelpFunc(a.helpFunc)
 	root.AddCommand(&cobra.Command{
 		Use:   "version",
@@ -321,6 +321,7 @@ If your worktree has local changes, clean skips the checked-out branch and can s
 	cleanCmd.Flags().BoolVar(&cleanAll, "all", false, "consider all tracked branches instead of only the current stack component")
 	cleanCmd.Flags().BoolVar(&cleanUntracked, "untracked", false, "also consider eligible untracked local branches outside persisted stack state")
 	root.AddCommand(cleanCmd)
+	a.addCompletionCmd(root)
 
 	return root
 }
