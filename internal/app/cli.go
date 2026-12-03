@@ -40,7 +40,7 @@ func (a *App) newRootCmd(invocation string) *cobra.Command {
 
 It tracks branch parentage, restacks descendants after history changes, and submits pull requests in stack order. When git-stack is on your PATH, Git also exposes it as git stack <command>.
 
-Mutating commands require a clean worktree. Commands such as new, state, restack, submit, reparent, and clean can infer and persist stack state automatically when the workflow is unambiguous.`,
+Mutating commands generally require a clean worktree. clean can remove other branches while you have local changes. Commands such as new, state, restack, submit, reparent, and clean can infer and persist stack state automatically when the workflow is unambiguous.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
@@ -306,7 +306,9 @@ For eligible merged branches, stack cleans them from local state, reparents surv
 		Short: "Delete merged local branches and reconcile stack state",
 		Long: `Delete local branches that are already merged and reconcile tracked stack state.
 
-clean requires a clean worktree, fetches origin with prune, builds a clean plan, prints that plan, and applies it after confirmation unless --yes is set. By default it only considers tracked branches in the current stack component and requires initialized tracked state. Use --all to consider every tracked branch.
+clean fetches origin with prune, builds a clean plan, prints that plan, and applies it after confirmation unless --yes is set. By default it only considers tracked branches in the current stack component and requires initialized tracked state. Use --all to consider every tracked branch.
+
+If your worktree has local changes, clean skips the checked-out branch and can still clean up other branches. Finish any active Git operation or pending restack before running clean.
 
 	Tracked branches are eligible only when their remote branch is gone, a merged PR can be found for that branch head, the PR targeted trunk, and the branch is fully integrated into trunk. Children of deleted tracked branches are reparented in stack state. With --untracked, clean also considers eligible untracked local branches globally.`,
 		Example: "  git-stack clean\n  git-stack clean --yes\n  git-stack clean --all --yes\n  git-stack clean --yes --untracked",

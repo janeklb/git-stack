@@ -4,12 +4,17 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 )
 
-const cleanLookupConcurrency = 4
+const (
+	cleanLookupConcurrency  = 4
+	cleanDirtyCurrentBranch = "worktree has local changes; switch branches or commit/stash changes first"
+)
 
 type pruneLocalCandidate struct {
 	Branch   string
@@ -53,10 +58,8 @@ type cleanLookupResult struct {
 }
 
 type pruneLocalScope struct {
-	trackedBranches    map[string]bool
-	trackedFromCurrent bool
-	allTracked         bool
-	includeUntracked   bool
+	trackedBranches  map[string]bool
+	includeUntracked bool
 }
 
 func cleanDiscoveryBranches(state *State, branches []string, scope pruneLocalScope) []string {
@@ -158,6 +161,13 @@ func (a *App) cmdClean(yes bool, all bool, untracked bool) error {
 	if err != nil {
 		return err
 	}
+	repo, err := discoverRepository(repoRoot, repositoryOptions{})
+	if err != nil {
+		return err
+	}
+	if err := ensureCleanOperationIdle(repo); err != nil {
+		return err
+	}
 	if untracked {
 		if _, err := ensurePersistedState(repoRoot, state, persisted, a.stdout); err != nil {
 			return err
@@ -167,27 +177,18 @@ func (a *App) cmdClean(yes bool, all bool, untracked bool) error {
 			return err
 		}
 	}
-	return a.runCleanCommand(repoRoot, state, yes, pruneLocalScope{trackedFromCurrent: true, allTracked: all, includeUntracked: untracked})
+	return a.runCleanCommand(repo, state, yes, all, untracked)
 }
 
-func (a *App) runCleanCommand(repoRoot string, state *State, yes bool, scope pruneLocalScope) error {
-	if err := ensureCleanWorktree(); err != nil {
-		return err
-	}
+func (a *App) runCleanCommand(repo *repository, state *State, yes, all, untracked bool) error {
 	if err := gitRun("fetch", "--prune", "origin"); err != nil {
 		return fmt.Errorf("clean fetch failed: %w", err)
 	}
-	if scope.trackedBranches == nil {
-		if scope.trackedFromCurrent {
-			current, err := currentBranch()
-			if err != nil {
-				return err
-			}
-			scope.trackedBranches = cleanTrackedScope(state, current, scope.allTracked)
-		} else {
-			scope.trackedBranches = allTrackedBranches(state)
-		}
+	current, err := currentBranch()
+	if err != nil {
+		return err
 	}
+	scope := pruneLocalScope{trackedBranches: cleanTrackedScope(state, current, all), includeUntracked: untracked}
 
 	if _, err := topoOrderSelected(state, scope.trackedBranches); err != nil {
 		return err
@@ -195,6 +196,21 @@ func (a *App) runCleanCommand(repoRoot string, state *State, yes bool, scope pru
 	plan, err := buildPruneLocalPlan(state, scope)
 	if err != nil {
 		return err
+	}
+	for i, candidate := range plan.Delete {
+		if !candidate.HasLocal || candidate.Branch != current {
+			continue
+		}
+		clean, err := worktreeCleanForSwitch()
+		if err != nil {
+			return err
+		}
+		if !clean {
+			plan.Delete = append(plan.Delete[:i], plan.Delete[i+1:]...)
+			plan.Skip = append(plan.Skip, pruneLocalSkip{Branch: current, Reason: cleanDirtyCurrentBranch})
+			sort.Slice(plan.Skip, func(i, j int) bool { return plan.Skip[i].Branch < plan.Skip[j].Branch })
+		}
+		break
 	}
 	if len(plan.Delete) == 0 {
 		if len(plan.Skip) > 0 {
@@ -210,14 +226,31 @@ func (a *App) runCleanCommand(repoRoot string, state *State, yes bool, scope pru
 		return nil
 	}
 
-	current, _ := currentBranch()
+	if err := ensureCleanOperationIdle(repo); err != nil {
+		return err
+	}
+	confirmedBranch, err := currentBranch()
+	if err != nil {
+		return err
+	}
+	if confirmedBranch != current {
+		return fmt.Errorf("current branch changed while planning clean; rerun clean to refresh the plan")
+	}
 	for _, candidate := range plan.Delete {
 		if candidate.HasLocal && current == candidate.Branch {
 			target := state.Trunk
 			if target == "" {
 				target = "main"
 			}
-			if err := gitRunQuiet("switch", target); err != nil {
+			clean, err := worktreeCleanForSwitch()
+			if err != nil {
+				return err
+			}
+			if !clean {
+				a.printlnf("%s -> skipped: %s", candidate.Branch, cleanDirtyCurrentBranch)
+				continue
+			}
+			if err := gitRunQuiet("switch", "--no-overwrite-ignore", target); err != nil {
 				a.printlnf("%s -> failed to switch to %s before deletion: %v", candidate.Branch, target, err)
 				continue
 			}
@@ -231,7 +264,7 @@ func (a *App) runCleanCommand(repoRoot string, state *State, yes bool, scope pru
 		}
 
 		if _, tracked := state.Branches[candidate.Branch]; tracked {
-			if err := pruneTrackedBranchFromState(repoRoot, state, candidate, a.stdout); err != nil {
+			if err := pruneTrackedBranchFromState(repo.worktreeRoot, state, candidate, a.stdout); err != nil {
 				return err
 			}
 		}
@@ -250,6 +283,29 @@ func (a *App) runCleanCommand(repoRoot string, state *State, yes bool, scope pru
 	}
 
 	a.println("clean completed")
+	return nil
+}
+
+func worktreeCleanForSwitch() (bool, error) {
+	out, err := gitOutput("status", "--porcelain", "--untracked-files=normal")
+	return strings.TrimSpace(out) == "", err
+}
+
+func ensureCleanOperationIdle(repo *repository) error {
+	op, err := repo.metadataStore().loadOperation()
+	if err != nil {
+		return err
+	}
+	if op != nil {
+		return fmt.Errorf("clean cannot run with a pending restack; use git-stack restack --continue or --abort")
+	}
+	for _, marker := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer", "BISECT_START"} {
+		if _, err := os.Lstat(filepath.Join(repo.worktreeGitDir, marker)); err == nil {
+			return fmt.Errorf("clean cannot run while a Git operation is in progress (%s); finish or abort it first", marker)
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
 	return nil
 }
 
